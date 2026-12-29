@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Traits\Auditable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -39,6 +40,7 @@ class Cobro extends Model
         'exonerado',
         'observacion',
         'registrado_por',
+        'metodo_previsto',
     ];
 
     protected $casts = [
@@ -71,6 +73,14 @@ class Cobro extends Model
     public function pagosVigentes(): HasMany
     {
         return $this->hasMany(PagoCobro::class)->whereNull('anulado_at');
+    }
+
+    /**
+     * Cobros con saldo por pagar (excluye pagados, exonerados y sin monto).
+     */
+    public function scopePagables(Builder $query): void
+    {
+        $query->where('exonerado', false)->whereColumn('total', '>', 'total_pagado');
     }
 
     /**
