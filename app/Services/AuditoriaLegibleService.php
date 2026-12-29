@@ -53,6 +53,7 @@ class AuditoriaLegibleService
         'costo_unitario' => 'Costo unitario',
         'tipo_movimiento' => 'Tipo de movimiento',
         'observacion' => 'Observación',
+        'metodo_previsto' => 'Método previsto',
         'fuera_rango' => 'Fuera de rango',
         'name' => 'Nombre',
         'email' => 'Correo',

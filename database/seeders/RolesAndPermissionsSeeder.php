@@ -176,6 +176,7 @@ class RolesAndPermissionsSeeder extends Seeder
             'filtro-de-sucursal-cobro',
             'registrar-cobro-muestra',
             'exportar-cobros',
+            'pagar-cobros-en-grupo',
 
             // Ayuda / Guía del Sistema
             'ver-ayuda',

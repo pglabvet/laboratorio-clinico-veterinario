@@ -7,6 +7,7 @@ use App\Models\Muestra;
 use App\Models\PagoCobro;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
 class CobroService
@@ -61,6 +62,26 @@ class CobroService
             ->orderByDesc(
                 Muestra::select('fecha_recepcion')->whereColumn('muestras.id', 'cobros.muestra_id')
             );
+    }
+
+    /**
+     * Totales de un grupo de cobros. Los exonerados no cuentan como deuda ni como monto a cobrar.
+     *
+     * @return array{cantidad: int, total: float, pagado: float, saldo: float, estados: array<string, int>}
+     */
+    public function resumir(Collection $cobros): array
+    {
+        $cobrables = $cobros->where('estado', '!=', Cobro::ESTADO_EXONERADO);
+
+        return [
+            'cantidad' => $cobros->count(),
+            'total' => (float) $cobrables->sum(fn ($c) => (float) $c->total),
+            'pagado' => (float) $cobros->sum(fn ($c) => (float) $c->total_pagado),
+            'saldo' => (float) $cobrables->sum(fn ($c) => $c->saldo),
+            'estados' => collect(Cobro::ESTADOS)
+                ->mapWithKeys(fn ($estado) => [$estado => $cobros->where('estado', $estado)->count()])
+                ->all(),
+        ];
     }
 
     /**
@@ -133,6 +154,33 @@ class CobroService
     }
 
     /**
+     * Pagar el saldo completo de varios cobros a la vez. Se registran todos o ninguno.
+     *
+     * @param  array<int, int>  $cobroIds
+     * @param  float  $totalEsperado  Total que el usuario confirmó; si los cobros cambiaron desde entonces, no se paga nada
+     * @return int Cantidad de cobros pagados
+     */
+    public function registrarPagoGrupal(array $cobroIds, string $metodo, float $totalEsperado, ?int $usuarioId = null): int
+    {
+        return DB::transaction(function () use ($cobroIds, $metodo, $totalEsperado, $usuarioId) {
+            $cobros = Cobro::whereIn('id', $cobroIds)->orderBy('id')->lockForUpdate()->get()
+                ->filter(fn (Cobro $cobro) => ! $cobro->exonerado && $cobro->saldo > 0);
+
+            if ($cobros->isEmpty()) {
+                throw new \DomainException('No hay cobros con saldo pendiente en la selección.');
+            }
+
+            if (round($cobros->sum('saldo'), 2) !== round($totalEsperado, 2)) {
+                throw new \DomainException('Los cobros seleccionados cambiaron. Cierre esta ventana y revise el total antes de pagar.');
+            }
+
+            $cobros->each(fn (Cobro $cobro) => $this->registrarPago($cobro, $cobro->saldo, $metodo, $usuarioId));
+
+            return $cobros->count();
+        });
+    }
+
+    /**
      * Anular un pago (no se borra, queda en el historial).
      */
     public function anularPago(PagoCobro $pago, string $motivo, ?int $usuarioId = null): void
@@ -171,6 +219,30 @@ class CobroService
             ]);
 
             $this->recalcular($cobro);
+        });
+    }
+
+    /**
+     * Editar los datos de un cobro y corregir el método de sus pagos vigentes. Se guarda todo o nada.
+     * El estado no se edita: sale de los pagos.
+     *
+     * @param  array{total: float, examen: ?string, observacion: ?string}  $datos
+     * @param  array<int, string>  $metodosPorPago  Método corregido por id de pago
+     * @param  string|null  $metodoPrevisto  Solo se guarda si el cobro aún no tiene pagos
+     */
+    public function editar(Cobro $cobro, array $datos, array $metodosPorPago = [], ?string $metodoPrevisto = null): void
+    {
+        DB::transaction(function () use ($cobro, $datos, $metodosPorPago, $metodoPrevisto) {
+            $this->actualizar($cobro, $datos['total'], $datos['examen'], $datos['observacion']);
+
+            foreach ($cobro->pagosVigentes()->whereIn('id', array_keys($metodosPorPago))->get() as $pago) {
+                $pago->update(['metodo' => $metodosPorPago[$pago->id]]);
+            }
+
+            $cobro->refresh();
+            if ($cobro->metodo_previsto !== $metodoPrevisto && $cobro->pagosVigentes()->doesntExist()) {
+                $cobro->update(['metodo_previsto' => $metodoPrevisto]);
+            }
         });
     }
 
