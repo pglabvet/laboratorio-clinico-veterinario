@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Services\CobroService;
 use Illuminate\Support\Facades\DB;
 use Livewire\Livewire;
+use PhpOffice\PhpSpreadsheet\IOFactory;
 use Spatie\Permission\Models\Permission;
 
 function crearSucursal(string $nombre): int
@@ -68,7 +69,7 @@ beforeEach(function () {
 test('la migración crea los permisos de cobros sin asignarlos a ningún rol', function () {
     $permisos = Permission::where('name', 'like', '%cobro%')->pluck('name');
 
-    expect($permisos)->toHaveCount(10)
+    expect($permisos)->toHaveCount(11)
         ->and(DB::table('role_has_permissions')
             ->whereIn('permission_id', Permission::where('name', 'like', '%cobro%')->pluck('id'))
             ->count())->toBe(0);
@@ -283,4 +284,264 @@ test('exporta cobros a PDF y Excel con los filtros', function () {
     $this->get(route('cobros.exportar.excel', ['estado' => 'Parcial']))
         ->assertOk()
         ->assertDownload();
+});
+
+test('el PDF de cobros con cientos de registros no agota la memoria', function () {
+    $muestra = collect($this->muestra->getAttributes())->except('id')->all();
+    foreach (range(1, 400) as $i) {
+        $muestraId = DB::table('muestras')->insertGetId([...$muestra, 'codigo_muestra' => "MASIVO{$i}"]);
+        DB::table('cobros')->insert([
+            'muestra_id' => $muestraId,
+            'examen' => 'Hemograma',
+            'total' => 100,
+            'estado' => Cobro::ESTADO_PENDIENTE,
+            'observacion' => 'Paga a fin de mes',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+    }
+    $this->actingAs(usuarioConPermisos(['ver-cobros', 'exportar-cobros'], $this->sucursalId));
+
+    gc_collect_cycles();
+    memory_reset_peak_usage();
+    $memoriaInicial = memory_get_usage();
+
+    $this->get(route('cobros.exportar.pdf'))->assertOk()->assertHeader('content-type', 'application/pdf');
+
+    expect((memory_get_peak_usage() - $memoriaInicial) / 1048576)->toBeLessThan(60);
+});
+
+describe('pago en grupo', function () {
+    beforeEach(function () {
+        // Uno pendiente, uno parcial, uno sin monto y uno exonerado
+        $this->service->actualizar($this->cobro, 100, 'Hemograma', null);
+        $this->parcial = $this->service->crearParaMuestra(crearMuestra($this->sucursalId, 'C260002'));
+        $this->service->actualizar($this->parcial, 200, 'Hemograma', null);
+        $this->service->registrarPago($this->parcial, 50, PagoCobro::METODO_QR);
+        $this->sinMonto = $this->service->crearParaMuestra(crearMuestra($this->sucursalId, 'C260003'));
+        $this->exonerado = $this->service->crearParaMuestra(crearMuestra($this->sucursalId, 'C260004'));
+        $this->service->actualizar($this->exonerado, 80, 'Hemograma', null);
+        $this->service->exonerar($this->exonerado->fresh(), 'Cortesía');
+    });
+
+    test('selecciona los pendientes del filtro y paga solo su saldo', function () {
+        $usuario = usuarioConPermisos(['ver-cobros', 'pagar-cobros-en-grupo'], $this->sucursalId);
+        $this->actingAs($usuario);
+
+        Livewire::test(GestionarCobros::class)
+            ->call('seleccionarPendientes')
+            ->assertCount('seleccionados', 2)
+            ->assertSee('2 cobros seleccionados')
+            ->call('abrirPagoGrupal')
+            ->assertSet('totalPagoGrupal', 250.0)
+            ->set('metodoPagoGrupal', PagoCobro::METODO_EFECTIVO)
+            ->call('guardarPagoGrupal')
+            ->assertHasNoErrors()
+            ->assertSet('modalPagoGrupal', false)
+            ->assertSet('seleccionados', []);
+
+        expect($this->cobro->fresh()->estado)->toBe(Cobro::ESTADO_PAGADO)
+            ->and($this->parcial->fresh()->estado)->toBe(Cobro::ESTADO_PAGADO)
+            ->and((float) $this->parcial->pagos()->reorder('id', 'desc')->first()->monto)->toBe(150.0)
+            ->and($this->cobro->pagos()->first()->registrado_por)->toBe($usuario->id)
+            ->and($this->sinMonto->pagos()->count())->toBe(0)
+            ->and($this->exonerado->pagos()->count())->toBe(0);
+    });
+
+    test('la selección respeta el rango de fechas y se quita al cambiar un filtro', function () {
+        $this->muestra->update(['fecha_recepcion' => now()->subMonth()]);
+        $this->actingAs(usuarioConPermisos(['ver-cobros', 'pagar-cobros-en-grupo'], $this->sucursalId));
+
+        Livewire::test(GestionarCobros::class)
+            ->set('filtroDesde', now()->subDay()->format('Y-m-d'))
+            ->call('seleccionarPendientes')
+            ->assertSet('seleccionados', [(string) $this->parcial->id])
+            ->set('filtroDesde', '')
+            ->assertSet('seleccionados', []);
+    });
+
+    test('no paga cobros de otra sucursal aunque se envíe su id', function () {
+        $ajeno = $this->service->crearParaMuestra(crearMuestra(crearSucursal('Norte'), 'N260001'));
+        $this->service->actualizar($ajeno, 300, 'Hemograma', null);
+        $this->actingAs(usuarioConPermisos(['ver-cobros', 'pagar-cobros-en-grupo'], $this->sucursalId));
+
+        Livewire::test(GestionarCobros::class)
+            ->set('seleccionados', [(string) $ajeno->id, (string) $this->cobro->id])
+            ->call('abrirPagoGrupal')
+            ->assertSet('totalPagoGrupal', 100.0)
+            ->call('guardarPagoGrupal');
+
+        expect($ajeno->pagos()->count())->toBe(0)
+            ->and($this->cobro->pagos()->count())->toBe(1);
+    });
+
+    test('si un cobro cambia antes de confirmar no se paga ninguno', function () {
+        $this->actingAs(usuarioConPermisos(['ver-cobros', 'pagar-cobros-en-grupo'], $this->sucursalId));
+
+        $componente = Livewire::test(GestionarCobros::class)
+            ->call('seleccionarPendientes')
+            ->call('abrirPagoGrupal');
+        $this->service->registrarPago($this->cobro, 100, PagoCobro::METODO_QR);
+
+        $componente->call('guardarPagoGrupal')->assertHasErrors('metodoPagoGrupal');
+
+        expect($this->parcial->fresh()->estado)->toBe(Cobro::ESTADO_PARCIAL)
+            ->and($this->cobro->pagos()->count())->toBe(1);
+    });
+
+    test('sin el permiso no se ve ni se puede usar', function () {
+        $this->actingAs(usuarioConPermisos(['ver-cobros', 'registrar-pago-cobro'], $this->sucursalId));
+
+        Livewire::test(GestionarCobros::class)->assertDontSee('Seleccionar todos los pendientes');
+        Livewire::test(GestionarCobros::class)->call('seleccionarPendientes')->assertForbidden();
+        Livewire::test(GestionarCobros::class)
+            ->set('seleccionados', [(string) $this->cobro->id])
+            ->call('guardarPagoGrupal')
+            ->assertForbidden();
+    });
+});
+
+describe('editar método de pago', function () {
+    beforeEach(function () {
+        $this->service->actualizar($this->cobro, 200, 'Hemograma', null);
+        $this->actingAs(usuarioConPermisos(['ver-cobros', 'editar-cobros'], $this->sucursalId));
+    });
+
+    test('corrige el método de cada pago sin cambiar montos ni estado', function () {
+        $primero = $this->service->registrarPago($this->cobro, 50, PagoCobro::METODO_EFECTIVO);
+        $segundo = $this->service->registrarPago($this->cobro, 150, PagoCobro::METODO_QR);
+
+        Livewire::test(GestionarCobros::class)
+            ->call('editar', $this->cobro->id)
+            ->assertSee('Método del pago de Bs 50.00')
+            ->set("metodosPorPago.{$primero->id}", PagoCobro::METODO_TARJETA)
+            ->call('guardarEdicion')
+            ->assertHasNoErrors()
+            ->assertSet('modalEditar', false);
+
+        expect($primero->fresh()->metodo)->toBe('Tarjeta')
+            ->and($segundo->fresh()->metodo)->toBe('QR')
+            ->and($this->cobro->pagos()->count())->toBe(2)
+            ->and($this->cobro->fresh()->estado)->toBe('Pagado');
+    });
+
+    test('rechaza métodos no válidos y no toca pagos de otro cobro', function () {
+        $pago = $this->service->registrarPago($this->cobro, 50, PagoCobro::METODO_EFECTIVO);
+        $otro = $this->service->crearParaMuestra(crearMuestra($this->sucursalId, 'C260002'));
+        $this->service->actualizar($otro, 100, 'Hemograma', null);
+        $pagoAjeno = $this->service->registrarPago($otro, 100, PagoCobro::METODO_EFECTIVO);
+
+        Livewire::test(GestionarCobros::class)
+            ->call('editar', $this->cobro->id)
+            ->set("metodosPorPago.{$pago->id}", 'Cheque')
+            ->call('guardarEdicion')
+            ->assertHasErrors("metodosPorPago.{$pago->id}")
+            ->set("metodosPorPago.{$pago->id}", PagoCobro::METODO_QR)
+            ->set("metodosPorPago.{$pagoAjeno->id}", PagoCobro::METODO_QR)
+            ->call('guardarEdicion');
+
+        expect($pago->fresh()->metodo)->toBe('QR')
+            ->and($pagoAjeno->fresh()->metodo)->toBe('Efectivo');
+    });
+
+    test('en un cobro pendiente guarda el método previsto sin marcarlo como pagado', function () {
+        $this->actingAs(usuarioConPermisos(['ver-cobros', 'editar-cobros', 'registrar-pago-cobro'], $this->sucursalId));
+
+        Livewire::test(GestionarCobros::class)
+            ->call('editar', $this->cobro->id)
+            ->assertSet('metodoPrevisto', '')
+            ->set('metodoPrevisto', PagoCobro::METODO_QR)
+            ->call('guardarEdicion')
+            ->assertHasNoErrors()
+            ->assertSee('previsto')
+            ->call('abrirPago', $this->cobro->id)
+            ->assertSet('metodoPago', PagoCobro::METODO_QR);
+
+        $cobro = $this->cobro->fresh();
+        expect($cobro->metodo_previsto)->toBe('QR')
+            ->and($cobro->estado)->toBe('Pendiente')
+            ->and((float) $cobro->total_pagado)->toBe(0.0)
+            ->and($cobro->pagos()->count())->toBe(0);
+    });
+
+    test('el método previsto se puede quitar y no acepta valores no válidos', function () {
+        $this->cobro->fresh()->update(['metodo_previsto' => PagoCobro::METODO_QR]);
+
+        Livewire::test(GestionarCobros::class)
+            ->call('editar', $this->cobro->id)
+            ->assertSet('metodoPrevisto', 'QR')
+            ->set('metodoPrevisto', 'Cheque')
+            ->call('guardarEdicion')
+            ->assertHasErrors('metodoPrevisto')
+            ->set('metodoPrevisto', '')
+            ->call('guardarEdicion')
+            ->assertHasNoErrors();
+
+        expect($this->cobro->fresh()->metodo_previsto)->toBeNull();
+    });
+});
+
+describe('Excel de cobros', function () {
+    beforeEach(function () {
+        $this->muestra->veterinaria->update(['nombre' => 'Clínica Veterinaria San Francisco Norte']);
+        $this->service->actualizar($this->cobro, 200, 'Hemograma', null);
+        $this->service->registrarPago($this->cobro, 200, PagoCobro::METODO_QR);
+
+        // Nombre igual en los primeros 31 caracteres y con un símbolo que Excel no admite en hojas
+        $otra = crearMuestra(crearSucursal('Norte'), 'N260001');
+        $otra->veterinaria->update(['nombre' => 'Clínica Veterinaria San Francisco Sur']);
+        $this->service->actualizar($this->service->crearParaMuestra($otra), 300, 'Urianálisis', null);
+        $tercera = crearMuestra($this->sucursalId, 'C260002');
+        $tercera->veterinaria->update(['nombre' => 'Pet/Care: 24h']);
+        $this->service->crearParaMuestra($tercera);
+
+        $this->actingAs(tap(usuarioConPermisos(['ver-cobros', 'exportar-cobros'], $this->sucursalId), function ($usuario) {
+            Permission::firstOrCreate(['name' => 'vista-general-sistema', 'guard_name' => 'web']);
+            $usuario->givePermissionTo('vista-general-sistema');
+        }));
+
+        $archivo = $this->get(route('cobros.exportar.excel'))->assertDownload()->baseResponse->getFile()->getPathname();
+        $this->libro = IOFactory::load($archivo);
+    });
+
+    test('tiene una hoja de resumen y una por veterinaria', function () {
+        expect($this->libro->getSheetNames())->toBe([
+            'Resumen',
+            'Clínica Veterinaria San Francis',
+            'Clínica Veterinaria San Fra (2)',
+            'Pet Care  24h',
+        ]);
+
+        $hojaSur = collect($this->libro->getSheet(2)->toArray())->flatten();
+        expect($hojaSur)->toContain('N260001')->not->toContain('C260001');
+    });
+
+    test('el resumen agrupa los cobros por sucursal con su subtotal', function () {
+        $filas = collect($this->libro->getSheet(0)->toArray());
+        $desde = $filas->search(fn ($fila) => $fila[8] === '¿Pagado?') + 1;
+
+        expect($filas->slice($desde)->map(fn ($fila) => $fila[4] ?: $fila[0])->values()->all())->toBe([
+            'Centro', 'C260001', 'C260002', 'Subtotal Centro (2)',
+            'Norte', 'N260001', 'Subtotal Norte (1)',
+        ])->and($filas->keyBy(0)['Subtotal Centro (2)'][6])->toBe('200.00')
+            ->and($filas->keyBy(0)['Subtotal Norte (1)'][7])->toBe('300.00');
+    });
+
+    test('el resumen muestra sucursal, examen y si se pagó, sin la hora', function () {
+        $filas = collect($this->libro->getSheet(0)->toArray());
+        $porCodigo = $filas->keyBy(4);
+
+        expect($porCodigo['C260001'][1])->toBe('Centro')
+            ->and($porCodigo['C260001'][2])->toBe('Hemograma')
+            ->and($porCodigo['C260001'][8])->toBe('Sí')
+            ->and($porCodigo['N260001'][1])->toBe('Norte')
+            ->and($porCodigo['N260001'][8])->toBe('No')
+            ->and($filas->keyBy(0)['Total (Bs)'][1])->toBe('500.00')
+            ->and($filas->keyBy(0)['Saldo pendiente (Bs)'][1])->toBe('300.00')
+            ->and(collect($porCodigo)->only(['C260001', 'N260001'])->pluck(5)->sort()->values()->all())->toBe(['200.00', '300.00']);
+
+        foreach ($this->libro->getAllSheets() as $hoja) {
+            expect(collect($hoja->toArray())->flatten()->implode(' '))->not->toMatch('/\\d{2}:\\d{2}/');
+        }
+    });
 });

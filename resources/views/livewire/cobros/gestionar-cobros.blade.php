@@ -188,12 +188,41 @@
         </div>
     </div>
 
+    {{-- Pago en grupo --}}
+    @can('pagar-cobros-en-grupo')
+        @if($cantidadPagables > 0 || $this->cobrosSeleccionados->isNotEmpty())
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-neutral-200 bg-white px-4 py-3 shadow-sm dark:border-neutral-700 dark:bg-neutral-800">
+            <div class="text-sm text-neutral-700 dark:text-neutral-300">
+                @if($this->cobrosSeleccionados->isNotEmpty())
+                    <span class="font-semibold">{{ $this->cobrosSeleccionados->count() }} {{ $this->cobrosSeleccionados->count() === 1 ? 'cobro seleccionado' : 'cobros seleccionados' }}</span>
+                    &middot; Total a pagar: <span class="font-semibold">Bs {{ number_format($this->cobrosSeleccionados->sum('saldo'), 2) }}</span>
+                @else
+                    Marque los cobros que desea pagar juntos.
+                @endif
+                @if($cantidadSinMonto > 0)
+                    <p class="text-xs text-neutral-500 dark:text-neutral-400">{{ $cantidadSinMonto }} sin monto: edite su total para poder pagarlos.</p>
+                @endif
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+                <flux:button wire:click="seleccionarPendientes" variant="outline" size="sm">Seleccionar todos los pendientes ({{ $cantidadPagables }})</flux:button>
+                @if($this->cobrosSeleccionados->isNotEmpty())
+                    <flux:button wire:click="quitarSeleccion" variant="ghost" size="sm">Quitar selección</flux:button>
+                    <flux:button wire:click="abrirPagoGrupal" variant="primary" size="sm" icon="banknotes">Pagar seleccionados</flux:button>
+                @endif
+            </div>
+        </div>
+        @endif
+    @endcan
+
     {{-- Tabla --}}
     <div class="overflow-hidden rounded-lg border border-neutral-200 bg-white shadow-md ring-1 ring-neutral-200/50 dark:border-neutral-700 dark:bg-neutral-800 dark:ring-neutral-700/50">
         <div class="overflow-x-auto">
             <table class="min-w-full divide-y divide-neutral-200 dark:divide-neutral-700">
                 <thead class="bg-neutral-50 dark:bg-neutral-900">
                     <tr>
+                        @can('pagar-cobros-en-grupo')
+                            <th scope="col" class="py-3 pl-6"><span class="sr-only">Seleccionar</span></th>
+                        @endcan
                         @foreach(['Fecha', 'Código', 'Paciente', 'Veterinaria', 'Sucursal', 'Examen', 'Total', 'Método', 'Estado', 'Observación', 'Acciones'] as $columna)
                             <th scope="col" class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-neutral-700 dark:text-neutral-300">{{ $columna }}</th>
                         @endforeach
@@ -203,6 +232,13 @@
                     @forelse($cobros as $cobro)
                         <tr class="hover:bg-neutral-50 dark:hover:bg-neutral-700/50 transition-colors duration-150 border-l-4 {{ $bordeEstado($cobro->estado) }}"
                             wire:key="cobro-{{ $cobro->id }}">
+                            @can('pagar-cobros-en-grupo')
+                            <td class="py-4 pl-6">
+                                @if(! $cobro->exonerado && $cobro->saldo > 0)
+                                    <flux:checkbox wire:model.live="seleccionados" value="{{ $cobro->id }}" aria-label="Seleccionar cobro {{ $cobro->muestra->codigo_muestra }}" />
+                                @endif
+                            </td>
+                            @endcan
                             <td class="whitespace-nowrap px-6 py-4 text-sm text-neutral-700 dark:text-neutral-300">
                                 <div class="flex flex-col">
                                     <span>{{ $cobro->muestra->fecha_recepcion?->format('d/m/Y') }}</span>
@@ -233,6 +269,11 @@
                                     <span class="inline-flex items-center rounded-full bg-neutral-100 px-2.5 py-0.5 text-xs font-medium text-neutral-800 dark:bg-neutral-700 dark:text-neutral-200">
                                         {{ $cobro->metodo }}
                                     </span>
+                                @elseif($cobro->metodo_previsto && ! $cobro->exonerado)
+                                    <div class="flex flex-col">
+                                        <span>{{ $cobro->metodo_previsto }}</span>
+                                        <span class="text-xs text-neutral-500 dark:text-neutral-400">previsto</span>
+                                    </div>
                                 @else
                                     <span class="text-neutral-400">-</span>
                                 @endif
@@ -284,7 +325,7 @@
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="11" class="px-6 py-12 text-center">
+                            <td colspan="12" class="px-6 py-12 text-center">
                                 <div class="flex flex-col items-center justify-center">
                                     <svg class="mb-3 h-12 w-12 text-neutral-400 dark:text-neutral-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M2.25 18.75a60.07 60.07 0 0 1 15.797 2.101c.727.198 1.453-.342 1.453-1.096V18.75M3.75 4.5v.75A.75.75 0 0 1 3 6h-.75m0 0v-.375c0-.621.504-1.125 1.125-1.125H20.25M2.25 6v9m18-10.5v.75c0 .414.336.75.75.75h.75m-1.5-1.5h.375c.621 0 1.125.504 1.125 1.125v9.75c0 .621-.504 1.125-1.125 1.125h-.375m1.5-1.5H21a.75.75 0 0 0-.75.75v.75m0 0H3.75m0 0h-.375a1.125 1.125 0 0 1-1.125-1.125V15m1.5 1.5v-.75A.75.75 0 0 0 3 15h-.75M15 10.5a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm3 0h.008v.008H18V10.5Zm-12 0h.008v.008H6V10.5Z" />
@@ -438,14 +479,68 @@
         </form>
     </flux:modal>
 
+    {{-- Modal pago en grupo --}}
+    <flux:modal wire:model="modalPagoGrupal" class="w-full max-w-lg">
+        <form wire:submit="guardarPagoGrupal" class="space-y-6">
+            <div>
+                <flux:heading size="lg">Pagar en Grupo</flux:heading>
+                <flux:subheading>Se pagará el saldo completo de cada cobro.</flux:subheading>
+            </div>
+            <div class="max-h-72 divide-y divide-neutral-200 overflow-y-auto rounded-xl border border-neutral-200 dark:divide-neutral-700 dark:border-neutral-700">
+                @foreach($this->cobrosSeleccionados as $cobro)
+                    <div class="flex items-center justify-between gap-3 px-4 py-2 text-sm" wire:key="grupo-{{ $cobro->id }}">
+                        <div class="min-w-0">
+                            <p class="font-medium text-neutral-900 dark:text-neutral-100">{{ $cobro->muestra->codigo_muestra }} &middot; {{ $cobro->muestra->paciente_nombre }}</p>
+                            <p class="text-xs text-neutral-500 dark:text-neutral-400">{{ $cobro->muestra->fecha_recepcion?->format('d/m/Y') }} &middot; {{ $cobro->muestra->veterinaria->nombre ?? 'N/A' }}</p>
+                        </div>
+                        <span class="whitespace-nowrap font-semibold text-neutral-900 dark:text-neutral-100">Bs {{ number_format($cobro->saldo, 2) }}</span>
+                    </div>
+                @endforeach
+            </div>
+            <div class="flex items-center justify-between text-neutral-900 dark:text-neutral-100">
+                <span class="text-sm">Total de {{ $this->cobrosSeleccionados->count() }} {{ $this->cobrosSeleccionados->count() === 1 ? 'cobro' : 'cobros' }}</span>
+                <span class="text-lg font-semibold">Bs {{ number_format((float) $totalPagoGrupal, 2) }}</span>
+            </div>
+            <flux:select wire:model="metodoPagoGrupal" label="Método de pago">
+                @foreach($this->metodos as $metodo)
+                    <flux:select.option value="{{ $metodo }}">{{ $metodo }}</flux:select.option>
+                @endforeach
+            </flux:select>
+            <div class="flex justify-end gap-3">
+                <flux:button type="button" wire:click="$set('modalPagoGrupal', false)" variant="ghost">Cancelar</flux:button>
+                <flux:button type="submit" variant="primary" icon="banknotes">Confirmar Pago</flux:button>
+            </div>
+        </form>
+    </flux:modal>
+
     {{-- Modal editar --}}
     <flux:modal wire:model="modalEditar" class="w-full max-w-lg">
         <form wire:submit="guardarEdicion" class="space-y-6">
             <div>
                 <flux:heading size="lg">Editar Cobro</flux:heading>
-                <flux:subheading>El total no puede ser menor a lo ya pagado.</flux:subheading>
+                <flux:subheading>El total no puede ser menor a lo ya pagado. El estado se calcula según los pagos.</flux:subheading>
             </div>
             <flux:input wire:model="total" type="number" step="0.01" min="0" label="Total (Bs)" />
+
+            @if($this->cobroEnEdicion)
+                @forelse($this->cobroEnEdicion->pagosVigentes as $pago)
+                    <flux:select wire:key="metodo-pago-{{ $pago->id }}" wire:model="metodosPorPago.{{ $pago->id }}" label="Método del pago de Bs {{ number_format((float) $pago->monto, 2) }} ({{ $pago->fecha_pago->format('d/m/Y') }})">
+                        @foreach($this->metodos as $metodo)
+                            <flux:select.option value="{{ $metodo }}">{{ $metodo }}</flux:select.option>
+                        @endforeach
+                    </flux:select>
+                @empty
+                    @unless($this->cobroEnEdicion->exonerado)
+                    <flux:select wire:key="metodo-previsto" wire:model="metodoPrevisto" label="Método de pago" description="Todavía no hay pagos: se guarda como previsto y el cobro sigue Pendiente.">
+                        <flux:select.option value="">Sin definir</flux:select.option>
+                        @foreach($this->metodos as $metodo)
+                            <flux:select.option value="{{ $metodo }}">{{ $metodo }}</flux:select.option>
+                        @endforeach
+                    </flux:select>
+                    @endunless
+                @endforelse
+            @endif
+
             <flux:input wire:model="examen" label="Examen" />
             <flux:textarea wire:model="observacion" label="Observación" rows="3" />
             <div class="flex justify-end gap-3">

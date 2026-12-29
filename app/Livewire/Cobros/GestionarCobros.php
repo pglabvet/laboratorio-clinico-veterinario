@@ -9,6 +9,7 @@ use App\Models\Veterinaria;
 use App\Services\CobroService;
 use Illuminate\Database\Eloquent\Builder;
 use Livewire\Attributes\Computed;
+use Livewire\Attributes\Locked;
 use Livewire\Component;
 use Livewire\WithPagination;
 
@@ -45,6 +46,16 @@ class GestionarCobros extends Component
 
     public $metodoPago = PagoCobro::METODO_EFECTIVO;
 
+    // Pago en grupo
+    public $seleccionados = [];
+
+    public $modalPagoGrupal = false;
+
+    public $metodoPagoGrupal = PagoCobro::METODO_EFECTIVO;
+
+    #[Locked]
+    public $totalPagoGrupal = 0;
+
     // Modal editar
     public $modalEditar = false;
 
@@ -55,6 +66,10 @@ class GestionarCobros extends Component
     public $examen = '';
 
     public $observacion = '';
+
+    public $metodosPorPago = [];
+
+    public $metodoPrevisto = '';
 
     // Modal exonerar
     public $modalExonerar = false;
@@ -115,8 +130,19 @@ class GestionarCobros extends Component
         $this->resetPage();
     }
 
+    /**
+     * Al cambiar un filtro se quita la selección, para no pagar cobros que ya no se ven.
+     */
+    public function updated($propiedad)
+    {
+        if ($propiedad === 'buscar' || str_starts_with($propiedad, 'filtro')) {
+            $this->seleccionados = [];
+        }
+    }
+
     public function limpiarFiltros()
     {
+        $this->seleccionados = [];
         $this->reset(['buscar', 'filtroEstado', 'filtroMetodo', 'filtroVeterinaria', 'filtroSucursal', 'filtroDesde', 'filtroHasta']);
         $this->resetPage();
     }
@@ -160,7 +186,7 @@ class GestionarCobros extends Component
         $this->resetValidation();
         $this->cobroPagoId = $cobro->id;
         $this->montoPago = $cobro->saldo > 0 ? number_format($cobro->saldo, 2, '.', '') : '';
-        $this->metodoPago = PagoCobro::METODO_EFECTIVO;
+        $this->metodoPago = $cobro->metodo_previsto ?? PagoCobro::METODO_EFECTIVO;
         $this->modalPago = true;
     }
 
@@ -187,6 +213,81 @@ class GestionarCobros extends Component
         $this->modalPago = false;
         $this->cobroPagoId = null;
         session()->flash('success', 'Pago registrado exitosamente.');
+    }
+
+    // ─── Acciones: Pago en grupo ───
+    public function seleccionarPendientes(CobroService $cobroService)
+    {
+        abort_unless(auth()->user()->can('pagar-cobros-en-grupo'), 403);
+
+        $this->seleccionados = $cobroService->consulta($this->filtros(), auth()->user())
+            ->pagables()
+            ->pluck('id')
+            ->map(fn ($id) => (string) $id)
+            ->all();
+    }
+
+    public function quitarSeleccion()
+    {
+        $this->seleccionados = [];
+    }
+
+    public function abrirPagoGrupal()
+    {
+        abort_unless(auth()->user()->can('pagar-cobros-en-grupo'), 403);
+
+        if ($this->cobrosSeleccionados->isEmpty()) {
+            return;
+        }
+
+        $this->resetValidation();
+        $this->totalPagoGrupal = round($this->cobrosSeleccionados->sum('saldo'), 2);
+        // Si todos esperan el mismo método, se propone ese
+        $previstos = $this->cobrosSeleccionados->pluck('metodo_previsto')->unique();
+        $this->metodoPagoGrupal = ($previstos->count() === 1 ? $previstos->first() : null) ?? PagoCobro::METODO_EFECTIVO;
+        $this->modalPagoGrupal = true;
+    }
+
+    public function guardarPagoGrupal(CobroService $cobroService)
+    {
+        abort_unless(auth()->user()->can('pagar-cobros-en-grupo'), 403);
+
+        $this->validate(['metodoPagoGrupal' => 'required|in:'.implode(',', PagoCobro::METODOS)]);
+
+        try {
+            $cantidad = $cobroService->registrarPagoGrupal(
+                $this->cobrosSeleccionados->modelKeys(),
+                $this->metodoPagoGrupal,
+                (float) $this->totalPagoGrupal,
+                auth()->id()
+            );
+        } catch (\DomainException $e) {
+            $this->addError('metodoPagoGrupal', $e->getMessage());
+
+            return;
+        }
+
+        $total = number_format((float) $this->totalPagoGrupal, 2);
+        $this->reset(['seleccionados', 'modalPagoGrupal', 'totalPagoGrupal']);
+        unset($this->cobrosSeleccionados);
+        session()->flash('success', "Se pagaron {$cantidad} cobros por un total de Bs {$total}.");
+    }
+
+    /**
+     * Cobros marcados que el usuario puede ver y que aún tienen saldo.
+     */
+    #[Computed]
+    public function cobrosSeleccionados()
+    {
+        if (empty($this->seleccionados)) {
+            return (new Cobro)->newCollection();
+        }
+
+        return $this->consultaVisible()
+            ->pagables()
+            ->whereIn('id', array_map('intval', $this->seleccionados))
+            ->with('muestra.veterinaria')
+            ->get();
     }
 
     // ─── Acciones: Anular pago (desde el detalle) ───
@@ -240,7 +341,21 @@ class GestionarCobros extends Component
         $this->total = number_format((float) $cobro->total, 2, '.', '');
         $this->examen = $cobro->examen;
         $this->observacion = $cobro->observacion;
+        $this->metodosPorPago = $cobro->pagosVigentes->pluck('metodo', 'id')->all();
+        $this->metodoPrevisto = $cobro->metodo_previsto ?? '';
+        unset($this->cobroEnEdicion);
         $this->modalEditar = true;
+    }
+
+    /**
+     * Cobro abierto en el modal de edición, con sus pagos vigentes.
+     */
+    #[Computed]
+    public function cobroEnEdicion()
+    {
+        return $this->cobroEditarId
+            ? $this->consultaVisible()->with('pagosVigentes')->find($this->cobroEditarId)
+            : null;
     }
 
     public function guardarEdicion(CobroService $cobroService)
@@ -251,12 +366,19 @@ class GestionarCobros extends Component
             'total' => 'required|numeric|min:0',
             'examen' => 'nullable|string|max:500',
             'observacion' => 'nullable|string|max:1000',
+            'metodosPorPago.*' => 'required|in:'.implode(',', PagoCobro::METODOS),
+            'metodoPrevisto' => 'nullable|in:'.implode(',', PagoCobro::METODOS),
         ], [
             'total.required' => 'Ingrese el total.',
         ]);
 
         try {
-            $cobroService->actualizar($this->buscarCobro($this->cobroEditarId), (float) $this->total, $this->examen, $this->observacion);
+            $cobroService->editar(
+                $this->buscarCobro($this->cobroEditarId),
+                ['total' => (float) $this->total, 'examen' => $this->examen, 'observacion' => $this->observacion],
+                $this->metodosPorPago,
+                $this->metodoPrevisto ?: null
+            );
         } catch (\DomainException $e) {
             $this->addError('total', $e->getMessage());
 
@@ -379,8 +501,13 @@ class GestionarCobros extends Component
         $query = $cobroService->consulta($this->filtros(), auth()->user())
             ->with(['muestra.veterinaria', 'muestra.sucursal', 'pagosVigentes']);
 
+        $puedePagarEnGrupo = auth()->user()->can('pagar-cobros-en-grupo');
+        $filtrados = fn () => $cobroService->consulta($this->filtros(), auth()->user());
+
         return view('livewire.cobros.gestionar-cobros', [
             'cobros' => $query->paginate(15),
+            'cantidadPagables' => $puedePagarEnGrupo ? $filtrados()->pagables()->count() : 0,
+            'cantidadSinMonto' => $puedePagarEnGrupo ? $filtrados()->where('exonerado', false)->where('total', '<=', 0)->count() : 0,
         ])->layout('components.layouts.app');
     }
 }
